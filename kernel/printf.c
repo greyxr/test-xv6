@@ -49,6 +49,25 @@ printint(long long xx, int base, int sign)
     consputc(buf[i]);
 }
 
+void
+backtrace()
+{
+  uint64 fp = r_fp();
+  // printf("Frame pointer: %p\n", (void *)fp);
+  // printf("%ld\n", PGROUNDDOWN(fp)+4096);
+  uint64 page = PGROUNDDOWN(fp)+4096;
+  while (fp < (page)) {
+  	void **ra = (void **)(fp-8);
+  	void **psp = (void **)(fp-16);
+	printf("%p\n", *ra);
+  	// printf("Saved return address: %p\n", *ra);
+  	// printf("Saved previous stack pointer: %p\n", *psp);
+	fp = (uint64)(*psp);
+  }
+  // printf("Saved return address 2: %p\n", *(int *)ptr+8);
+  // printf("backtrace called\n");
+}
+
 static void
 printptr(uint64 x)
 {
@@ -162,6 +181,7 @@ printf(char *fmt, ...)
 void
 panic(char *s)
 {
+  backtrace();
   pr.locking = 0;
   printf("panic: ");
   printf("%s\n", s);

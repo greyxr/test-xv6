@@ -1,0 +1,9 @@
+1. a2
+2. The calls to f and g are implicit in the load 12 to a1 instruction, since 12 is the return from f(8)+1. The compiler has cut out the unnecessary calls and inlined the return directly.
+3. 0x000000000000040a
+4. After the jalr to printf, the ra register will hold the return address for start(), which called main.
+5. He110 World
+6. 0x726c6400
+7. No, since printf is printing an integer represented as 57616, endianness doesn't matter.
+8. Garbage
+9. Since printf() prints whatever is in the second argument register, and it wasn't set, it will be garbage.
