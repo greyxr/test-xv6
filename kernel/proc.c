@@ -124,7 +124,7 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
-
+  
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
     freeproc(p);
@@ -139,7 +139,20 @@ found:
     release(&p->lock);
     return 0;
   }
-
+  // Allocate a usyscall struct
+  struct usyscall *u;
+  if((u = kalloc()) == 0) {
+    printf("Failed to allocate usyscall\n");
+    return 0;
+  }
+  u->pid=p->pid;
+  if (mappages(p->pagetable, USYSCALL, PGSIZE, (uint64)u, PTE_U | PTE_R) < 0) {
+    printf("Failed to map USYSCALL\n");
+    uvmunmap(p->pagetable, USYSCALL, 1, 1);
+    return 0;
+  }
+  // printf("Allocated usyscall. Pid: %d\n", u->pid);
+ 
   // Set up new context to start executing at forkret,
   // which returns to user space.
   memset(&p->context, 0, sizeof(p->context));
@@ -157,6 +170,7 @@ freeproc(struct proc *p)
 {
   if(p->trapframe)
     kfree((void*)p->trapframe);
+
   p->trapframe = 0;
   if(p->pagetable)
     proc_freepagetable(p->pagetable, p->sz);
@@ -210,8 +224,13 @@ proc_pagetable(struct proc *p)
 void
 proc_freepagetable(pagetable_t pagetable, uint64 sz)
 {
+  // printf("Proc freepagetable\n");
   uvmunmap(pagetable, TRAMPOLINE, 1, 0);
   uvmunmap(pagetable, TRAPFRAME, 1, 0);
+  pte_t *pte = walk(pagetable, USYSCALL, 0);
+  if (pte && (*pte & PTE_V)) {
+    uvmunmap(pagetable, USYSCALL, 1, 1);
+  }
   uvmfree(pagetable, sz);
 }
 
@@ -321,7 +340,6 @@ fork(void)
   acquire(&np->lock);
   np->state = RUNNABLE;
   release(&np->lock);
-
   return pid;
 }
 
