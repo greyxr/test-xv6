@@ -92,18 +92,36 @@ kvminithart()
 //   21..29 -- 9 bits of level-1 index.
 //   12..20 -- 9 bits of level-0 index.
 //    0..11 -- 12 bits of byte offset within the page.
+
 pte_t *
-walk(pagetable_t pagetable, uint64 va, int alloc)
+walk(pagetable_t pagetable, uint64 va, int alloc){
+  return walk_super(pagetable, va, alloc, 0);
+}
+
+pte_t *
+walk_super(pagetable_t pagetable, uint64 va, int alloc, int super)
 {
   if(va >= MAXVA)
     panic("walk");
-
+  //if(super){
+    //printf("walking super\n");
+  //}
   for(int level = 2; level > 0; level--) {
     pte_t *pte = &pagetable[PX(level, va)];
+    if (super && level == 1){
+      return pte;
+    }
     if(*pte & PTE_V) {
+      //if(super){
+        //printf("Found valid PTE in level %d\n", level);
+      //}
       pagetable = (pagetable_t)PTE2PA(*pte);
 #ifdef LAB_PGTBL
+      //if(*pte & PTE_S){
+        //printf("Superpage found in walk.\n");
+      //}
       if(PTE_LEAF(*pte)) {
+        //printf("Returning leaf node in walk. Super: %ld\n", (*pte & PTE_S));
         return pte;
       }
 #endif
@@ -157,10 +175,10 @@ kvmmap(pagetable_t kpgtbl, uint64 va, uint64 pa, uint64 sz, int perm)
 // Returns 0 on success, -1 if walk() couldn't
 // allocate a needed page-table page.
 int
-mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
-{
+mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm){
   uint64 a, last;
   pte_t *pte;
+  int sz = PGSIZE;
 
   if((va % PGSIZE) != 0)
     panic("mappages: va not aligned");
@@ -172,7 +190,7 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
     panic("mappages: size");
   
   a = va;
-  last = va + size - PGSIZE;
+  last = va + size - sz;
   for(;;){
     if((pte = walk(pagetable, a, 1)) == 0)
       return -1;
@@ -181,9 +199,30 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
     *pte = PA2PTE(pa) | perm | PTE_V;
     if(a == last)
       break;
-    a += PGSIZE;
-    pa += PGSIZE;
+    a += sz;
+    pa += sz;
   }
+  return 0;
+}
+
+int
+mappages_super(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
+{
+  pte_t *pte;
+
+  if((va % PGSIZE) != 0)
+    panic("mappages: va not aligned");
+
+  if((size % PGSIZE) != 0)
+    panic("mappages: size not aligned");
+
+  if(size == 0)
+    panic("mappages: size");
+  if((pte = walk_super(pagetable, va, 1, 1)) == 0)
+    return -1;
+  if(*pte & PTE_V)
+    panic("mappages: remap");
+  *pte = PA2PTE(pa) | perm | PTE_V;
   return 0;
 }
 
@@ -210,9 +249,21 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
     }
     if(PTE_FLAGS(*pte) == PTE_V)
       panic("uvmunmap: not a leaf");
+    int isSuperPage = 0;
+    if(*pte & PTE_S){
+      printf("Superpage found\n");
+      isSuperPage = 1;
+    }
     if(do_free){
       uint64 pa = PTE2PA(*pte);
-      kfree((void*)pa);
+      if(isSuperPage){
+        superfree((void*)pa);
+      }else{
+        kfree((void*)pa);
+      }
+    }
+    if(isSuperPage){
+      a += (SUPERPGSIZE - sz);
     }
     *pte = 0;
   }
@@ -261,7 +312,32 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
     return oldsz;
 
   oldsz = PGROUNDUP(oldsz);
-  for(a = oldsz; a < newsz; a += sz){
+  if ((newsz - oldsz) > SUPERPGSIZE){
+    oldsz = SUPERPGROUNDUP(oldsz);
+  }
+  int superpages = 0;
+  a = oldsz;
+  sz = SUPERPGSIZE;
+  while ((newsz - a) > sz) {
+    printf("Attempting to allocate superpage in uvmalloc.\n");
+    superpages += 1;
+    mem = superkalloc();
+    if(mem == 0){
+      printf("Failed to allocate superpage.\n");
+      uvmdealloc(pagetable, a, oldsz);
+      return 0;
+    }
+    if(mappages_super(pagetable, a, sz, (uint64)mem, PTE_R|PTE_S|PTE_U|PTE_V|xperm) != 0){
+      printf("Mappages_super failed\n");
+      superfree(mem);
+      uvmdealloc(pagetable, a, oldsz);
+      return 0;
+    }
+    printf("Allocated superpage.\n");
+    a += sz;
+  }
+  printf("Allocating superpages: %d\n", superpages);
+  for(; a < newsz; a += sz){
     sz = PGSIZE;
     mem = kalloc();
     if(mem == 0){
@@ -351,13 +427,30 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
     if((*pte & PTE_V) == 0)
       panic("uvmcopy: page not present");
     pa = PTE2PA(*pte);
+    uint64 sz;
     flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
-      goto err;
+    if (*pte & PTE_S){
+      printf("uvmcopy superpage\n");
+      sz = SUPERPGSIZE;
+      if((mem = superkalloc()) == 0)
+        goto err;
+    }else{
+      sz = PGSIZE;
+      if((mem = kalloc()) == 0)
+        goto err;
+    }
+    memmove(mem, (char*)pa, sz);
+    if (sz == PGSIZE) {
+      if(mappages(new, i, sz, (uint64)mem, flags) != 0){
+        kfree(mem);
+        goto err;
+      }
+    }else{
+      printf("uvmcopy: superpage\n");
+      if(mappages_super(new, i, sz, (uint64)mem, flags) != 0){
+        superfree(mem);
+        goto err;
+      }
     }
   }
   return 0;
@@ -490,8 +583,38 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 #ifdef LAB_PGTBL
 void
 vmprint(pagetable_t pagetable) {
-  // your code here
+  printf("printwalk: %p\n", (void *)pagetable);
+  // With a given pagetable:
+  // For every entry:
+  // Walk
+  printwalk(pagetable, 1, 0);
 }
+
+void
+printwalk(pagetable_t pagetable, int level, uint64 va) {
+  // With a given pagetable:
+  // For every entry:
+  // Walk
+  // there are 2^9 = 512 PTEs in a page table.
+  for(int i = 0; i < 512; i++){
+    pte_t pte = pagetable[i];
+    if((pte & PTE_V) && (pte & (PTE_R|PTE_W|PTE_X)) == 0){
+      // this PTE points to a lower-level page table.
+    for(int j = 0; j < level; j++){
+      printf(".. ");
+    }
+      uint64 child = PTE2PA(pte);
+      printf("%p: pte %p pa %p\n", (void *)va, (void *)pte, (void *)PTE2PA(pte));
+      printwalk((pagetable_t)child, level+1, va | (i << (12 - (3*level))));
+    } else if(pte & PTE_V){
+    for(int j = 0; j < level; j++){
+      printf(".. ");
+    }
+      printf("%p: pte %p pa %p\n", (void *)va, (void *)pte, (void *)PTE2PA(pte));
+    }
+  }
+}
+
 #endif
 
 
